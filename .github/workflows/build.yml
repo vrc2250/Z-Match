@@ -3,7 +3,9 @@ name: Build Executables
 on:
   push:
     branches: [ main ]
-  workflow_dispatch:  # allows manual trigger from GitHub UI
+    tags:
+      - 'v*'              # triggers on any tag like v1.0, v1.2.3 etc.
+  workflow_dispatch:      # allows manual trigger from GitHub UI
 
 jobs:
   build:
@@ -56,3 +58,44 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.binary }}
           retention-days: 30
+
+  # Only runs when a version tag is pushed (e.g. v1.0)
+  release:
+    needs: build           # wait for all 3 builds to finish first
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Rename artifacts for release
+        run: |
+          mv artifacts/Z-Match-Linux/Z-Match        artifacts/Z-Match-Linux
+          mv artifacts/Z-Match-Windows/Z-Match.exe  artifacts/Z-Match-Windows.exe
+          mv artifacts/Z-Match-MacOS/Z-Match        artifacts/Z-Match-MacOS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Z-Match ${{ github.ref_name }}"
+          body: |
+            ## Z-Match ${{ github.ref_name }}
+
+            Download the version for your operating system below.
+
+            | Platform | File |
+            |----------|------|
+            | 🐧 Linux   | `Z-Match-Linux` |
+            | 🪟 Windows | `Z-Match-Windows.exe` |
+            | 🍎 macOS   | `Z-Match-MacOS` |
+
+            > **macOS note:** First launch may require right-click → Open to bypass Gatekeeper.
+          files: |
+            artifacts/Z-Match-Linux
+            artifacts/Z-Match-Windows.exe
+            artifacts/Z-Match-MacOS
+          draft: false
+          prerelease: false

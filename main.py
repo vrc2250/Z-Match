@@ -11,7 +11,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import pandas as pd
 import tkinter as tk
@@ -287,6 +287,7 @@ def copy_and_rename_files(
     source_dir: str,
     dest_dir: str,
     actual_files_map: Optional[dict[str, str]] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> tuple[list[MatchResult], list[str]]:
     """
     Copy matched files to dest_dir with their new names.
@@ -294,6 +295,8 @@ def copy_and_rename_files(
     Args:
         actual_files_map: Optional dict of {lowercase_name: actual_name} for
                           case-insensitive lookup. Built from os.listdir if not provided.
+        progress_callback: Optional callable invoked as (done, total, filename)
+                           after each file is processed, for UI progress reporting.
 
     Returns:
         (successful_matches, error_messages)
@@ -306,11 +309,14 @@ def copy_and_rename_files(
     if actual_files_map is None:
         actual_files_map = {f.lower(): f for f in os.listdir(source_dir)}
 
-    for match in matches:
+    total = len(matches)
+    for done, match in enumerate(matches, start=1):
         # Resolve the real filename on disk (handles .WAV vs .wav etc.)
         actual_name = actual_files_map.get(match.original_filename.lower())
         if not actual_name:
             errors.append(f"NOT FOUND on disk: {match.original_filename}")
+            if progress_callback:
+                progress_callback(done, total, match.original_filename)
             continue
 
         src = os.path.join(source_dir, actual_name)
@@ -321,6 +327,9 @@ def copy_and_rename_files(
             successful.append(match)
         except OSError as exc:
             errors.append(f"COPY FAILED: {actual_name}\n  → {exc}")
+
+        if progress_callback:
+            progress_callback(done, total, match.new_filename)
 
     return successful, errors
 
@@ -380,6 +389,8 @@ def generate_pdf_report(
 def identify_active_tracks(df: pd.DataFrame) -> tuple[list[str], dict[str, str]]:
     """
     Scan recorder DataFrame for populated track/name columns.
+    Handles both modern format (Track1, Track2...) and
+    older Zaxcom Maxx/Nomad format (Name1, Name2...).
 
     Returns:
         (active_cols, display_name -> column_name mapping)
@@ -396,7 +407,18 @@ def identify_active_tracks(df: pd.DataFrame) -> tuple[list[str], dict[str, str]]
         if not populated:
             continue
         active_cols.append(col)
-        display = populated[0] if len(populated) == 1 else col
+
+        # Build a human-readable display name:
+        # - Single unique value → use that value (e.g. "MIX", "Boom")
+        # - Multiple values → use the most common non-empty value + col name
+        #   so the user knows which track slot it is
+        if len(populated) == 1:
+            display = populated[0]
+        else:
+            most_common = max(populated, key=lambda n: list(df[col]).count(n))
+            display = f"{most_common} ({col})"
+
+        # Avoid duplicate display names
         if display in mapping:
             display = f"{display} ({col})"
         mapping[display] = col
@@ -488,7 +510,7 @@ class AudioRenamerApp:
 
     def _build_top_bar(self) -> None:
         """Configuration bar at the top of the window."""
-        bar = tk.LabelFrame(self.root, text="Configuration & Recorder Metadata")
+        bar = tk.LabelFrame(self.root, text="Configuration & Recorder Metadata Version 1.0")
         bar.pack(pady=10, fill="x", padx=10)
 
         # File loaders
@@ -837,11 +859,25 @@ class AudioRenamerApp:
                 f"extra characters in the FileName column of the Transmitter CSV."
             )
 
+        # --- Progress dialog shown while files are copied ---
+        progress = self._build_progress_dialog(len(self.matches))
+
+        def on_progress(done: int, total: int, filename: str) -> None:
+            progress["bar"]["value"] = done
+            progress["count_var"].set(f"Copying {done} of {total}…")
+            progress["file_var"].set(filename)
+            progress["win"].update_idletasks()
+            progress["win"].update()
+
         # Case-insensitive copy — match disk filename regardless of case
-        copied, errors = copy_and_rename_files(
-            self.matches, self.transmitter_source_dir, target_dir,
-            actual_files_map=actual_files,
-        )
+        try:
+            copied, errors = copy_and_rename_files(
+                self.matches, self.transmitter_source_dir, target_dir,
+                actual_files_map=actual_files,
+                progress_callback=on_progress,
+            )
+        finally:
+            progress["win"].destroy()
 
         # Surface any copy errors immediately so the user knows what failed
         if errors:
@@ -919,6 +955,47 @@ class AudioRenamerApp:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _build_progress_dialog(self, total: int) -> dict:
+        """Create a modal progress window centred on the main window.
+
+        Returns a dict with the window plus the widgets/vars the copy
+        callback updates: {"win", "bar", "count_var", "file_var"}.
+        """
+        win = tk.Toplevel(self.root)
+        win.withdraw()  # hide until positioned to prevent flash in corner
+        win.title("Copying Files")
+        win.resizable(False, False)
+
+        tk.Label(win, text="Copying matched files…",
+                 font=("Arial", 13, "bold")).pack(padx=30, pady=(16, 8))
+
+        count_var = tk.StringVar(value=f"Copying 0 of {total}…")
+        tk.Label(win, textvariable=count_var, font=("Arial", 10)).pack(padx=30)
+
+        bar = ttk.Progressbar(win, orient="horizontal", length=420,
+                              mode="determinate", maximum=max(total, 1))
+        bar.pack(padx=30, pady=(8, 6))
+
+        file_var = tk.StringVar(value="")
+        tk.Label(win, textvariable=file_var, font=("Arial", 9), fg="#555555",
+                 width=58, anchor="center").pack(padx=30, pady=(0, 16))
+
+        # Centre over the main window
+        self.root.update_idletasks()
+        win.update_idletasks()
+        root_x, root_y = self.root.winfo_rootx(), self.root.winfo_rooty()
+        root_w, root_h = self.root.winfo_width(), self.root.winfo_height()
+        win_w, win_h = win.winfo_reqwidth(), win.winfo_reqheight()
+        mx = root_x + (root_w - win_w) // 2
+        my = root_y + (root_h - win_h) // 2
+        win.geometry(f"{win_w}x{win_h}+{mx}+{my}")
+
+        win.deiconify()
+        win.grab_set()  # modal — block interaction with main window during copy
+        win.update_idletasks()
+
+        return {"win": win, "bar": bar, "count_var": count_var, "file_var": file_var}
 
     def _update_match_button_state(self) -> None:
         ready = (
