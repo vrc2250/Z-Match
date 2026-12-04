@@ -307,7 +307,10 @@ def scan_recorder_folder(
     if not frames:
         return None, [], warnings
 
-    combined = pd.concat(frames, ignore_index=True)
+    # Rolls can have different track-column sets (e.g. Track1-2 vs Track1-8),
+    # so concat fills the gaps with NaN. parse_csv already blanked NaN per file;
+    # re-blank here so downstream string joins never hit a float NaN.
+    combined = pd.concat(frames, ignore_index=True).fillna("")
     return combined, rolls, warnings
 
 
