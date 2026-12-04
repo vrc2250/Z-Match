@@ -238,6 +238,79 @@ def parse_csv(path: str, list_num: int) -> tuple[pd.DataFrame, str]:
     return df, sound_roll
 
 
+# Column names used to tag aggregated recorder rows with their origin roll.
+# Double-underscored to avoid clashing with any real recorder CSV column.
+SOUND_ROLL_COL = "__SoundRoll__"
+ROLL_FOLDER_COL = "__RollFolder__"
+
+
+def _find_recorder_csv(folder: str) -> Optional[str]:
+    """Return the first CSV under *folder* that looks like a recorder export.
+
+    A recorder CSV is identified by a 'FileID' header somewhere in the file
+    (the same marker parse_csv uses). Searches the folder recursively so the
+    CSV can sit at the roll's top level or in a subfolder.
+    """
+    for root, _dirs, files in os.walk(folder):
+        for name in sorted(files):
+            if not name.lower().endswith(".csv"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                with open(path, "r", encoding="latin1") as fh:
+                    head = fh.read(16384)
+            except OSError:
+                continue
+            if "FileID" in head:
+                return path
+    return None
+
+
+def scan_recorder_folder(
+    top_dir: str,
+) -> tuple[Optional[pd.DataFrame], list[str], list[str]]:
+    """Aggregate every roll subfolder's recorder CSV into one DataFrame.
+
+    Walks the immediate subfolders of *top_dir* (each a Master Recorder roll),
+    parses the recorder CSV found in each, tags its rows with the roll's
+    sound-roll value and origin folder, and concatenates them.
+
+    Returns:
+        (combined_df or None, roll_names, warnings)
+        - combined_df has a fresh 0..N index so tree iids / recorder_idx stay
+          unique across rolls; None if no recorder CSV was found anywhere.
+        - roll_names: sound-roll string per contributing folder, in scan order.
+        - warnings: human-readable notes about skipped/failed folders.
+    """
+    frames: list[pd.DataFrame] = []
+    rolls: list[str] = []
+    warnings: list[str] = []
+
+    for entry in sorted(os.listdir(top_dir)):
+        sub = os.path.join(top_dir, entry)
+        if not os.path.isdir(sub):
+            continue
+        csv_path = _find_recorder_csv(sub)
+        if not csv_path:
+            warnings.append(f"No recorder CSV found in: {entry}")
+            continue
+        try:
+            df, sound_roll = parse_csv(csv_path, 1)
+        except Exception as exc:
+            warnings.append(f"Failed to parse {entry}: {exc}")
+            continue
+        df[SOUND_ROLL_COL] = sound_roll
+        df[ROLL_FOLDER_COL] = sub
+        frames.append(df)
+        rolls.append(sound_roll)
+
+    if not frames:
+        return None, [], warnings
+
+    combined = pd.concat(frames, ignore_index=True)
+    return combined, rolls, warnings
+
+
 def find_matches(
     recorder_df: pd.DataFrame,
     transmitter_df: pd.DataFrame,
@@ -513,9 +586,12 @@ class AudioRenamerApp:
         bar = tk.LabelFrame(self.root, text="Configuration & Recorder Metadata Version 1.0")
         bar.pack(pady=10, fill="x", padx=10)
 
-        # File loaders
+        # File loaders — two recorder modes stacked in column 0
         tk.Button(bar, text="Load Recorder CSV", command=lambda: self._load_file(1), width=18).grid(
-            row=0, column=0, rowspan=2, padx=2, pady=10
+            row=0, column=0, padx=2, pady=(10, 1)
+        )
+        tk.Button(bar, text="Load Recorder Folder", command=self._load_recorder_folder, width=18).grid(
+            row=1, column=0, padx=2, pady=(1, 10)
         )
         tk.Button(bar, text="Load Transmitter CSV", command=lambda: self._load_file(2), width=18).grid(
             row=0, column=1, rowspan=2, padx=2
@@ -637,6 +713,59 @@ class AudioRenamerApp:
             self.transmitter_frame.config(text=f"Transmitter Files (Count: {len(df)})")
 
         self._update_match_button_state()
+
+    def _load_recorder_folder(self) -> None:
+        """Scan a top-level folder of recorder roll subfolders into one catalog.
+
+        Each immediate subfolder is treated as a Master Recorder roll; its
+        recorder CSV is parsed and all rows are aggregated into one combined
+        recorder_df. The transmitter side is unaffected — you still load and
+        run each transmitter folder individually against this catalog.
+        """
+        top = filedialog.askdirectory(
+            initialdir=self.home_dir,
+            title="Select TOP folder containing Recorder roll subfolders",
+        )
+        if not top:
+            return
+
+        try:
+            df, rolls, warnings = scan_recorder_folder(top)
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not scan folder:\n{exc}")
+            return
+
+        if df is None:
+            detail = "\n".join(warnings[:15]) if warnings else ""
+            messagebox.showerror(
+                "No Recorder CSVs Found",
+                f"No recorder CSV (containing a 'FileID' header) was found in any "
+                f"subfolder of:\n{top}\n\n{detail}",
+            )
+            return
+
+        self.recorder_df = df
+
+        # Sound-roll display: one roll shows its value, several show a count
+        unique_rolls = list(dict.fromkeys(r for r in rolls if r))
+        self.sound_roll_var.set(
+            unique_rolls[0] if len(unique_rolls) == 1 else f"{len(unique_rolls)} rolls"
+        )
+
+        self._setup_track_selector(df)
+        self._update_match_button_state()
+
+        summary = (
+            f"Loaded {len(df)} take(s) from {len(rolls)} recorder roll(s):\n"
+            f"{', '.join(unique_rolls)}"
+        )
+        if warnings:
+            summary += "\n\nSkipped:\n" + "\n".join(warnings[:15])
+            if len(warnings) > 15:
+                summary += f"\n...and {len(warnings) - 15} more."
+            messagebox.showwarning("Recorder Folders Scanned", summary)
+        else:
+            messagebox.showinfo("Recorder Folders Scanned", summary)
 
     # ------------------------------------------------------------------
     # Track selector
@@ -831,7 +960,20 @@ class AudioRenamerApp:
                 names_seen.append(name)
 
         char_segment = re.sub(r"[^\w\-]", "-", "-".join(names_seen) or "Unknown")
-        folder_name = f"SR{self.sound_roll_var.get()}_{char_segment}"
+
+        # Sound-roll segment: list every roll the matched takes came from.
+        # Folder-scan mode tags each recorder row with its roll; single-CSV
+        # mode has no such column, so fall back to the displayed sound roll.
+        fallback_roll = self.sound_roll_var.get()
+        rolls_seen: list[str] = []
+        for match in self.matches:
+            roll = str(
+                self.recorder_df.loc[match.recorder_idx].get(SOUND_ROLL_COL, fallback_roll)
+            ).strip()
+            if roll and roll not in rolls_seen:
+                rolls_seen.append(roll)
+        roll_segment = re.sub(r"[^\w\-]", "-", "-".join(rolls_seen) or fallback_roll)
+        folder_name = f"SR{roll_segment}_{char_segment}"
 
         dest_parent = filedialog.askdirectory(
             title=f"DESTINATION: Create Folder [{folder_name}] In:",
