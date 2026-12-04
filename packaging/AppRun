@@ -1,0 +1,4 @@
+#!/bin/sh
+# AppRun — launch the bundled Z-Match executable
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/Z-Match" "$@"

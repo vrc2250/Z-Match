@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Z-Match
+Comment=Match recorder metadata with transmitter audio files, rename/copy and report
+Exec=Z-Match
+Icon=z-match
+Categories=AudioVideo;Audio;Utility;
+Terminal=false

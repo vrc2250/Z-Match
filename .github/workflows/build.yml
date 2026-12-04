@@ -59,6 +59,39 @@ jobs:
           path: ${{ matrix.binary }}
           retention-days: 30
 
+      # Wrap the Linux binary in an AppImage so it runs on any distro.
+      - name: Build AppImage (Linux only)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -e
+          export ARCH=x86_64
+          export APPIMAGE_EXTRACT_AND_RUN=1   # runners have no FUSE
+
+          # Assemble the AppDir around the onefile binary using the
+          # packaging assets committed under packaging/
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps
+          cp dist/Z-Match AppDir/usr/bin/Z-Match
+          chmod +x AppDir/usr/bin/Z-Match
+          cp packaging/z-match.png AppDir/z-match.png
+          cp packaging/z-match.png AppDir/usr/share/icons/hicolor/256x256/apps/z-match.png
+          cp packaging/Z-Match.desktop AppDir/Z-Match.desktop
+          cp packaging/AppRun AppDir/AppRun
+          chmod +x AppDir/AppRun
+
+          # Fetch appimagetool and build
+          curl -sSL -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ./appimagetool AppDir Z-Match-x86_64.AppImage
+
+      - name: Upload AppImage artifact
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Z-Match-AppImage
+          path: Z-Match-x86_64.AppImage
+          retention-days: 30
+
   # Only runs when a version tag is pushed (e.g. v1.0)
   release:
     needs: build           # wait for all 3 builds to finish first
@@ -73,9 +106,10 @@ jobs:
 
       - name: Rename artifacts for release
         run: |
-          mv artifacts/Z-Match-Linux/Z-Match        artifacts/Z-Match-Linux
-          mv artifacts/Z-Match-Windows/Z-Match.exe  artifacts/Z-Match-Windows.exe
-          mv artifacts/Z-Match-MacOS/Z-Match        artifacts/Z-Match-MacOS
+          mv artifacts/Z-Match-Linux/Z-Match                   artifacts/Z-Match-Linux
+          mv artifacts/Z-Match-Windows/Z-Match.exe             artifacts/Z-Match-Windows.exe
+          mv artifacts/Z-Match-MacOS/Z-Match                   artifacts/Z-Match-MacOS
+          mv artifacts/Z-Match-AppImage/Z-Match-x86_64.AppImage artifacts/Z-Match-x86_64.AppImage
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -88,13 +122,16 @@ jobs:
 
             | Platform | File |
             |----------|------|
-            | 🐧 Linux   | `Z-Match-Linux` |
+            | 🐧 Linux (binary)   | `Z-Match-Linux` |
+            | 🐧 Linux (AppImage) | `Z-Match-x86_64.AppImage` |
             | 🪟 Windows | `Z-Match-Windows.exe` |
             | 🍎 macOS   | `Z-Match-MacOS` |
 
+            > **Linux AppImage:** `chmod +x Z-Match-x86_64.AppImage` then run it. Works on most distros.
             > **macOS note:** First launch may require right-click → Open to bypass Gatekeeper.
           files: |
             artifacts/Z-Match-Linux
+            artifacts/Z-Match-x86_64.AppImage
             artifacts/Z-Match-Windows.exe
             artifacts/Z-Match-MacOS
           draft: false
