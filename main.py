@@ -659,6 +659,41 @@ def _scene_root(scene: str) -> str:
     return m.group(1) if m else (str(scene).strip() or "—")
 
 
+def build_output_folder_name(rolls: list[str], names: list[str],
+                             max_len: int = 120) -> str:
+    """Compose the destination folder name 'SR<rolls>_<characters>'.
+
+    Lists every roll when that fits, but a transmitter can match takes across
+    many rolls — joining 25+ roll names overflows the filesystem's 255-byte
+    name limit. So when the full name is too long, the roll list collapses to
+    a sorted first-to-last range + count, and the character list is trimmed as
+    a last resort, keeping the result safely under *max_len*.
+    """
+    def clean(s: str) -> str:
+        return re.sub(r"[^\w\-]", "-", s)
+
+    char_seg = clean("-".join(dict.fromkeys(n for n in names if n)) or "Unknown")
+    uniq_rolls = list(dict.fromkeys(r for r in rolls if r))
+    roll_seg = clean("-".join(uniq_rolls) or "Unknown")
+
+    name = f"SR{roll_seg}_{char_seg}"
+    if len(name) <= max_len:
+        return name
+
+    # Too long: summarise the rolls as a natural-sorted range + count.
+    if len(uniq_rolls) > 1:
+        ordered = sorted(uniq_rolls, key=_natural_key)
+        roll_seg = clean(f"{ordered[0]}-to-{ordered[-1]}_{len(uniq_rolls)}rolls")
+    name = f"SR{roll_seg}_{char_seg}"
+    if len(name) <= max_len:
+        return name
+
+    # Still long: trim the character segment.
+    prefix = f"SR{roll_seg}_"
+    keep = max(1, max_len - len(prefix) - 4)
+    return f"{prefix}{char_seg[:keep].rstrip('-')}-etc"
+
+
 def enable_column_sort(tree: ttk.Treeview, columns: tuple[str, ...]) -> None:
     """Let the given data columns be sorted by clicking their header.
 
@@ -1303,11 +1338,9 @@ class AudioRenamerApp:
             if name and name not in names_seen:
                 names_seen.append(name)
 
-        char_segment = re.sub(r"[^\w\-]", "-", "-".join(names_seen) or "Unknown")
-
-        # Sound-roll segment: list every roll the matched takes came from.
-        # Folder-scan mode tags each recorder row with its roll; single-CSV
-        # mode has no such column, so fall back to the displayed sound roll.
+        # Rolls the matched takes came from. Folder-scan mode tags each recorder
+        # row with its roll; single-CSV mode has no such column, so fall back to
+        # the displayed sound roll.
         fallback_roll = self.sound_roll_var.get()
         rolls_seen: list[str] = []
         for match in self.matches:
@@ -1316,8 +1349,13 @@ class AudioRenamerApp:
             ).strip()
             if roll and roll not in rolls_seen:
                 rolls_seen.append(roll)
-        roll_segment = re.sub(r"[^\w\-]", "-", "-".join(rolls_seen) or fallback_roll)
-        folder_name = f"SR{roll_segment}_{char_segment}"
+        if not rolls_seen and fallback_roll:
+            rolls_seen = [fallback_roll]
+
+        # Lists all rolls when short enough; compacts to a range + count when a
+        # transmitter spans many rolls (otherwise the name overflows the 255-char
+        # filesystem limit and os.makedirs fails).
+        folder_name = build_output_folder_name(rolls_seen, names_seen)
 
         dest_parent = filedialog.askdirectory(
             title=f"DESTINATION: Create Folder [{folder_name}] In:",
