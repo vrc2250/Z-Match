@@ -25,17 +25,28 @@ from tkinter import filedialog, messagebox, ttk
 class CheckboxTreeview(ttk.Treeview):
     """
     A ttk.Treeview subclass that draws a ☐/☑ checkbox as the first visible
-    column.  Check-state is stored per iid in self._checked (set of iids).
+    column.  Check-state is stored per *leaf* iid in self._checked.
+
+    Supports two layouts:
+        - Flat (default): every row is a leaf with its own checkbox.
+        - Grouped: parent rows (e.g. roll folders, inserted via insert_group)
+          hold leaf children. A parent shows a tri-state box derived from its
+          children (☑ all / ◪ some / ☐ none); clicking it toggles them all.
+
+    Check-state always lives on leaves, so checked_items() and set_all()
+    operate on leaves regardless of layout.
 
     Public API:
-        check(iid)   / uncheck(iid)
-        is_checked(iid) -> bool
-        checked_items() -> list[str]   # iids of all checked rows
-        set_all(state: bool)           # check or uncheck every visible row
+        check(iid) / uncheck(iid) / is_checked(iid) -> bool
+        checked_items() -> list[str]   # checked leaf iids, in tree order
+        set_all(state: bool)           # check or uncheck every leaf
+        insert_group(text, iid)        # add a collapsible parent row
+        set_tree_mode(enabled: bool)   # show/hide the #0 tree (grouping) column
     """
 
     BOX_CHECKED   = "☑"
     BOX_UNCHECKED = "☐"
+    BOX_PARTIAL   = "◪"
     CB_COL        = "__cb__"
 
     def __init__(self, parent, columns, **kw):
@@ -55,40 +66,79 @@ class CheckboxTreeview(ttk.Treeview):
         self.bind("<ButtonRelease-1>", self._on_click)
 
     # ------------------------------------------------------------------
+    # Leaf/parent helpers
+    # ------------------------------------------------------------------
+
+    def _is_parent(self, iid: str) -> bool:
+        return bool(self.get_children(iid))
+
+    def _all_leaves(self) -> list[str]:
+        """Every leaf iid in tree order (recursing into groups)."""
+        leaves: list[str] = []
+
+        def walk(parent: str) -> None:
+            for iid in self.get_children(parent):
+                if self.get_children(iid):
+                    walk(iid)
+                else:
+                    leaves.append(iid)
+
+        walk("")
+        return leaves
+
+    # ------------------------------------------------------------------
     # Public helpers
     # ------------------------------------------------------------------
 
     def check(self, iid: str) -> None:
         self._checked.add(iid)
         self._redraw(iid)
+        self._redraw_parent(iid)
 
     def uncheck(self, iid: str) -> None:
         self._checked.discard(iid)
         self._redraw(iid)
+        self._redraw_parent(iid)
 
     def is_checked(self, iid: str) -> bool:
         return iid in self._checked
 
     def checked_items(self) -> list[str]:
-        """Return iids of every currently-checked row (in tree order)."""
-        return [iid for iid in self.get_children() if iid in self._checked]
+        """Return checked *leaf* iids (in tree order)."""
+        return [iid for iid in self._all_leaves() if iid in self._checked]
 
     def set_all(self, state: bool) -> None:
-        """Check or uncheck every visible row and sync the header."""
-        for iid in self.get_children():
+        """Check or uncheck every leaf, then refresh groups + header."""
+        for iid in self._all_leaves():
             if state:
                 self._checked.add(iid)
             else:
                 self._checked.discard(iid)
             self._redraw(iid)
+        self.refresh_all_parents()
         self._sync_header()
 
+    def set_tree_mode(self, enabled: bool) -> None:
+        """Show (grouped) or hide (flat) the #0 tree column with expand arrows."""
+        if enabled:
+            self.configure(show="tree headings")
+            self.heading("#0", text="Roll / File")
+            self.column("#0", width=220, minwidth=140, stretch=False)
+        else:
+            self.configure(show="headings")
+
+    def refresh_all_parents(self) -> None:
+        """Recompute every group row's tri-state box from its children."""
+        for iid in self.get_children(""):
+            if self.get_children(iid):
+                self._redraw(iid)
+
     # ------------------------------------------------------------------
-    # Overrides
+    # Overrides / inserts
     # ------------------------------------------------------------------
 
     def insert(self, parent, index, iid=None, **kw):
-        """Insert a row defaulting to checked, then sync header."""
+        """Insert a leaf row defaulting to checked, then sync header."""
         values = list(kw.pop("values", ()))
         kw["values"] = [self.BOX_CHECKED, *values]
         result = super().insert(parent, index, iid=iid, **kw)
@@ -96,6 +146,18 @@ class CheckboxTreeview(ttk.Treeview):
         self._checked.add(actual_iid)
         self._sync_header()
         return result
+
+    def insert_group(self, text: str, iid: str, open_: bool = False) -> str:
+        """Insert a collapsible parent row (e.g. a roll folder).
+
+        The group is NOT added to _checked — its box is derived from children.
+        """
+        n_cols = len(self["columns"])
+        super().insert(
+            "", "end", iid=iid, text=text, open=open_,
+            values=[self.BOX_CHECKED, *([""] * (n_cols - 1))],
+        )
+        return iid
 
     def delete(self, *items) -> None:
         targets = items if items else self.get_children()
@@ -116,35 +178,67 @@ class CheckboxTreeview(ttk.Treeview):
         self.heading(self.CB_COL, text=self.BOX_UNCHECKED)
 
     def _redraw(self, iid: str) -> None:
-        """Update the checkbox symbol for a single row."""
-        symbol = self.BOX_CHECKED if iid in self._checked else self.BOX_UNCHECKED
+        """Update one row's checkbox symbol (tri-state for group rows)."""
+        children = self.get_children(iid)
+        if children:
+            on = sum(1 for c in children if c in self._checked)
+            if on == 0:
+                symbol = self.BOX_UNCHECKED
+            elif on == len(children):
+                symbol = self.BOX_CHECKED
+            else:
+                symbol = self.BOX_PARTIAL
+        else:
+            symbol = self.BOX_CHECKED if iid in self._checked else self.BOX_UNCHECKED
         row_vals = list(self.item(iid, "values"))
         if row_vals:
             row_vals[0] = symbol
             self.item(iid, values=row_vals)
 
+    def _redraw_parent(self, iid: str) -> None:
+        parent = self.parent(iid)
+        if parent:
+            self._redraw(parent)
+
+    def _set_group(self, group_iid: str, state: bool) -> None:
+        """Check/uncheck every child of a group row."""
+        for child in self.get_children(group_iid):
+            if state:
+                self._checked.add(child)
+            else:
+                self._checked.discard(child)
+            self._redraw(child)
+        self._redraw(group_iid)
+
     def _sync_header(self) -> None:
-        """Set header symbol based purely on current _checked state."""
-        all_iids = self.get_children()
-        all_on = bool(all_iids) and all(iid in self._checked for iid in all_iids)
+        """Header symbol reflects whether every leaf is checked."""
+        leaves = self._all_leaves()
+        all_on = bool(leaves) and all(iid in self._checked for iid in leaves)
         self.heading(self.CB_COL, text=self.BOX_CHECKED if all_on else self.BOX_UNCHECKED)
 
     def _toggle_all(self) -> None:
-        """Header clicked: if every row is checked → uncheck all, else check all."""
-        all_iids = self.get_children()
-        all_on = bool(all_iids) and all(iid in self._checked for iid in all_iids)
+        """Header clicked: if every leaf is checked → uncheck all, else check all."""
+        leaves = self._all_leaves()
+        all_on = bool(leaves) and all(iid in self._checked for iid in leaves)
         self.set_all(not all_on)
 
     def _on_click(self, event: tk.Event) -> None:
-        """Row clicked: toggle that row's checkbox. Ignore header/column clicks."""
-        # identify_region tells us if the click landed on a cell row vs heading
+        """Row clicked: toggle its checkbox. Group rows toggle all their files.
+
+        Clicks on the #0 tree column / expand arrow report region 'tree', so
+        they fall through to ttk's native expand/collapse and never toggle.
+        """
         region = self.identify_region(event.x, event.y)
         if region != "cell":
-            return  # heading clicks are handled by command= binding, don't double-fire
+            return  # heading + expand-arrow clicks handled elsewhere
         iid = self.identify_row(event.y)
         if not iid:
             return
-        if iid in self._checked:
+        if self.get_children(iid):  # group row → toggle all children
+            children = self.get_children(iid)
+            all_on = all(c in self._checked for c in children)
+            self._set_group(iid, not all_on)
+        elif iid in self._checked:
             self.uncheck(iid)
         else:
             self.check(iid)
@@ -545,6 +639,37 @@ def scroll_tree_to_item(tree: ttk.Treeview, item_index: int) -> None:
         tree.yview_moveto(item_index / total)
 
 
+def _natural_key(value: str) -> list:
+    """Split a string into text/number chunks for human-friendly sorting,
+    so "Scene 2" sorts before "Scene 10" and "12A" sorts near "12B"."""
+    return [int(t) if t.isdigit() else t.lower()
+            for t in re.split(r"(\d+)", str(value))]
+
+
+def enable_column_sort(tree: ttk.Treeview, columns: tuple[str, ...]) -> None:
+    """Let the given data columns be sorted by clicking their header.
+
+    Each click toggles ascending/descending. Only top-level rows are
+    reordered; each row keeps its values and (for a CheckboxTreeview) its
+    check state, since tree.move() preserves the item by iid.
+    """
+    def sort_by(col: str, descending: bool) -> None:
+        items = [(tree.set(iid, col), iid) for iid in tree.get_children("")]
+        items.sort(key=lambda t: _natural_key(t[0]), reverse=descending)
+        for pos, (_val, iid) in enumerate(items):
+            tree.move(iid, "", pos)
+        tree.heading(col, command=lambda c=col: sort_by(c, not descending))
+
+    for col in columns:
+        tree.heading(col, command=lambda c=col: sort_by(c, False))
+
+
+def disable_column_sort(tree: ttk.Treeview, columns: tuple[str, ...]) -> None:
+    """Remove header click-sort commands (used in the grouped-by-roll view)."""
+    for col in columns:
+        tree.heading(col, command="")
+
+
 # ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
@@ -565,6 +690,9 @@ class AudioRenamerApp:
         self.track_mapping: dict[str, str] = {}
         self.active_track_cols: list[str] = []
         self.transmitter_source_dir: Optional[str] = None
+
+        # Recorder list layout: "flat" (all files, sortable) or "roll" (grouped)
+        self.recorder_view = "flat"
 
         # Paths
         self.home_dir = str(Path.home())
@@ -641,9 +769,10 @@ class AudioRenamerApp:
 
         self.recorder_frame = tk.LabelFrame(list_frame, text="Recorder Metadata")
         self.recorder_frame.pack(side="left", expand=True, fill="both", padx=2)
+        self.recorder_columns = ("TimeCode", "UserBits", "Scene", "Take", "All Tracks / Names")
         self.recorder_tree = build_treeview(
             self.recorder_frame,
-            ("TimeCode", "UserBits", "Scene", "Take", "All Tracks / Names"),
+            self.recorder_columns,
             use_checkboxes=True,
         )
 
@@ -706,6 +835,9 @@ class AudioRenamerApp:
         if list_num == 1:
             self.recorder_df = df
             self.sound_roll_var.set(sound_roll)
+            # A single CSV is one roll — the flat sortable view is the only one
+            # that makes sense, so skip the view picker.
+            self.recorder_view = "flat"
             self._setup_track_selector(df)
         else:
             self.transmitter_df = df
@@ -716,6 +848,52 @@ class AudioRenamerApp:
             self.transmitter_frame.config(text=f"Transmitter Files (Count: {len(df)})")
 
         self._update_match_button_state()
+
+    def _choose_recorder_view(self) -> str:
+        """Modal popup to pick how the aggregated recorder list is displayed.
+
+        Returns "roll" (grouped, collapsible per roll) or "flat" (all files,
+        sortable columns). Defaults to "flat" if the window is closed.
+        """
+        dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
+        dlg.title("Choose Recorder View")
+        dlg.resizable(False, False)
+        choice = {"view": "flat"}
+
+        tk.Label(dlg, text="How should the recorder list be shown?",
+                 font=("Arial", 13, "bold")).pack(padx=24, pady=(18, 12))
+
+        def pick(view: str) -> None:
+            choice["view"] = view
+            dlg.destroy()
+
+        btns = tk.Frame(dlg)
+        btns.pack(padx=24, pady=(0, 18))
+        tk.Button(
+            btns, text="View 1 — Group by Roll\n(folders expand to files)",
+            command=lambda: pick("roll"), width=28, height=3,
+            bg="#2196F3", fg="white", font=("Arial", 10),
+        ).pack(side="left", padx=6)
+        tk.Button(
+            btns, text="View 2 — All Files\n(flat, click headers to sort)",
+            command=lambda: pick("flat"), width=28, height=3,
+            bg="#4CAF50", fg="white", font=("Arial", 10),
+        ).pack(side="left", padx=6)
+
+        # Centre over the main window before showing (avoids corner flash)
+        self.root.update_idletasks()
+        dlg.update_idletasks()
+        root_x, root_y = self.root.winfo_rootx(), self.root.winfo_rooty()
+        root_w, root_h = self.root.winfo_width(), self.root.winfo_height()
+        dlg_w, dlg_h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        mx = root_x + (root_w - dlg_w) // 2
+        my = root_y + (root_h - dlg_h) // 2
+        dlg.geometry(f"{dlg_w}x{dlg_h}+{mx}+{my}")
+        dlg.deiconify()
+        dlg.grab_set()
+        self.root.wait_window(dlg)
+        return choice["view"]
 
     def _load_recorder_folder(self) -> None:
         """Scan a top-level folder of recorder roll subfolders into one catalog.
@@ -755,6 +933,8 @@ class AudioRenamerApp:
             unique_rolls[0] if len(unique_rolls) == 1 else f"{len(unique_rolls)} rolls"
         )
 
+        # Let the user pick how the recorder list is laid out for this project
+        self.recorder_view = self._choose_recorder_view()
         self._setup_track_selector(df)
         self._update_match_button_state()
 
@@ -779,6 +959,9 @@ class AudioRenamerApp:
         display_options = ["Select Track"] + list(self.track_mapping.keys())
         self.track_combo["values"] = display_options
         self.track_combo.current(0)
+        # Fresh load: wipe any carried-over check state so every file starts
+        # selected. (Track-filter changes keep state via _refresh_recorder_list.)
+        self.recorder_tree.reset()
         self._refresh_recorder_list()
 
     def _on_track_selected(self, _event=None) -> None:
@@ -789,50 +972,83 @@ class AudioRenamerApp:
         if self.recorder_df is None:
             return
 
-        # Preserve existing check state before clearing the tree.
-        # Keys are iid strings; True = checked, False = unchecked.
+        # Preserve existing check state (per leaf iid) before clearing the tree.
         # Rows not yet seen default to checked when first inserted.
         saved_checks: dict[str, bool] = {
             iid: self.recorder_tree.is_checked(iid)
-            for iid in self.recorder_tree.get_children()
+            for iid in self.recorder_tree._all_leaves()
         }
 
         selection = self.track_combo.get()
-        self.recorder_tree.delete(*self.recorder_tree.get_children())
+        self.recorder_tree.reset()
         self.filtered_recorder_indices = []
 
-        if selection == "Select Track":
-            for idx, row in self.recorder_df.iterrows():
+        # Gather the (idx, row, names) tuples to display, honouring the track
+        # filter.  In "Select Track" mode the names cell lists every active
+        # track; otherwise it shows just the selected character.
+        display_rows: list[tuple[int, pd.Series, str]] = []
+        for idx, row in self.recorder_df.iterrows():
+            if selection == "Select Track":
                 names = ", ".join(
                     row.get(c, "") for c in self.active_track_cols if row.get(c, "")
                 )
-                self.recorder_tree.insert(
-                    "", "end",
-                    values=[row.get("TimeCode"), row.get("UserBits"), row.get("Scene"), row.get("Take"), names],
-                    iid=str(idx),
-                )
-                self.filtered_recorder_indices.append(idx)
-            self.recorder_frame.config(text=f"Recorder Metadata (Total Takes: {len(self.recorder_df)})")
-        else:
-            col = self.track_mapping[selection]
-            count = 0
-            for idx, row in self.recorder_df.iterrows():
+                display_rows.append((idx, row, names))
+            else:
+                col = self.track_mapping.get(selection, "")
                 char = row.get(col, "")
                 if char:
+                    display_rows.append((idx, row, char))
+
+        def row_values(row: pd.Series, names: str) -> list:
+            return [row.get("TimeCode"), row.get("UserBits"),
+                    row.get("Scene"), row.get("Take"), names]
+
+        if self.recorder_view == "roll":
+            # Grouped: a collapsible parent per roll folder, files nested under.
+            self.recorder_tree.set_tree_mode(True)
+            disable_column_sort(self.recorder_tree, self.recorder_columns)
+            groups: dict[str, list[tuple[int, pd.Series, str]]] = {}
+            labels: dict[str, str] = {}
+            for idx, row, names in display_rows:
+                folder = str(row.get(ROLL_FOLDER_COL, "")) or "—"
+                roll = str(row.get(SOUND_ROLL_COL, "")) or "—"
+                groups.setdefault(folder, []).append((idx, row, names))
+                labels[folder] = roll
+            for folder, items in groups.items():
+                group_iid = f"__roll__{folder}"
+                self.recorder_tree.insert_group(
+                    f"Roll {labels[folder]}  ({len(items)})", group_iid
+                )
+                for idx, row, names in items:
                     self.recorder_tree.insert(
-                        "", "end",
-                        values=[row.get("TimeCode"), row.get("UserBits"), row.get("Scene"), row.get("Take"), char],
-                        iid=str(idx),
+                        group_iid, "end", values=row_values(row, names), iid=str(idx)
                     )
                     self.filtered_recorder_indices.append(idx)
-                    count += 1
-            self.recorder_frame.config(text=f"Recorder Metadata ({selection} Count: {count})")
+            frame_label = (
+                f"Recorder Metadata — {len(groups)} roll(s), "
+                f"{len(display_rows)} take(s)"
+            )
+        else:
+            # Flat: every take as its own sortable row.
+            self.recorder_tree.set_tree_mode(False)
+            enable_column_sort(self.recorder_tree, self.recorder_columns)
+            for idx, row, names in display_rows:
+                self.recorder_tree.insert(
+                    "", "end", values=row_values(row, names), iid=str(idx)
+                )
+                self.filtered_recorder_indices.append(idx)
+            if selection == "Select Track":
+                frame_label = f"Recorder Metadata (Total Takes: {len(display_rows)})"
+            else:
+                frame_label = f"Recorder Metadata ({selection} Count: {len(display_rows)})"
 
-        # Restore saved check states. Rows that existed before keep their state;
-        # brand-new rows (not in saved_checks) stay checked (insert default).
-        for iid in self.recorder_tree.get_children():
+        self.recorder_frame.config(text=frame_label)
+
+        # Restore saved check states; brand-new rows stay checked (insert default).
+        for iid in self.recorder_tree._all_leaves():
             if iid in saved_checks and not saved_checks[iid]:
                 self.recorder_tree.uncheck(iid)
+        self.recorder_tree.refresh_all_parents()
         self.recorder_tree._sync_header()
 
     # ------------------------------------------------------------------
@@ -846,12 +1062,14 @@ class AudioRenamerApp:
         track_display = self.track_combo.get()
         track_col = self.track_mapping.get(track_display, "")
 
-        # Clear previous results
+        # Clear previous results. Recorder rows may be nested under roll groups
+        # in View 1, so clear tags on leaves (files), not just top-level rows.
         self.matches = []
         self.preview_tree.delete(*self.preview_tree.get_children())
-        for tree in (self.recorder_tree, self.transmitter_tree):
-            for item in tree.get_children():
-                tree.item(item, tags=())
+        for item in self.recorder_tree._all_leaves():
+            self.recorder_tree.item(item, tags=())
+        for item in self.transmitter_tree.get_children():
+            self.transmitter_tree.item(item, tags=())
 
         # Only match against rows the user has checked (iids are pandas df indices)
         checked_iids = (
@@ -875,7 +1093,7 @@ class AudioRenamerApp:
             offset_limit=self.time_offset_var.get(),
         )
 
-        first_rec_idx = first_trans_idx = None
+        first_rec_iid = first_trans_idx = None
         mismatch_count = 0
 
         # Tag for orange highlight on transmitter tree
@@ -898,8 +1116,8 @@ class AudioRenamerApp:
                 else:
                     self.transmitter_tree.item(trans_iid, tags=(tag,))
 
-            if first_rec_idx is None:
-                first_rec_idx = self.recorder_tree.index(rec_iid)
+            if first_rec_iid is None and self.recorder_tree.exists(rec_iid):
+                first_rec_iid = rec_iid
                 first_trans_idx = self.transmitter_tree.index(trans_iid)
 
             fps_label = f"{match.fps_recorder:.2f} / {match.fps_transmitter:.2f}"
@@ -922,9 +1140,9 @@ class AudioRenamerApp:
             if match.fps_mismatch:
                 mismatch_count += 1
 
-        # Scroll to first match
-        if first_rec_idx is not None:
-            scroll_tree_to_item(self.recorder_tree, first_rec_idx)
+        # Scroll to first match. see() also expands the roll group in View 1.
+        if first_rec_iid is not None:
+            self.recorder_tree.see(first_rec_iid)
         if first_trans_idx is not None:
             scroll_tree_to_item(self.transmitter_tree, first_trans_idx)
 
