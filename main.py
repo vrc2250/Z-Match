@@ -725,8 +725,13 @@ class AudioRenamerApp:
             row=1, column=0, padx=2, pady=(1, 10)
         )
         tk.Button(bar, text="Load Transmitter CSV", command=lambda: self._load_file(2), width=18).grid(
-            row=0, column=1, rowspan=2, padx=2
+            row=0, column=1, padx=2, pady=(10, 1)
         )
+        self.change_view_btn = tk.Button(
+            bar, text="Change View", command=self._change_recorder_view,
+            width=18, state="disabled",
+        )
+        self.change_view_btn.grid(row=1, column=1, padx=2, pady=(1, 10))
 
         # Offset spinner
         tk.Label(bar, text="Offset(s):").grid(row=0, column=2, rowspan=2, padx=2)
@@ -895,6 +900,24 @@ class AudioRenamerApp:
         self.root.wait_window(dlg)
         return choice["view"]
 
+    def _change_recorder_view(self) -> None:
+        """Re-open the view picker on demand and re-render the recorder list.
+
+        Current check selections are preserved (they live on leaf iids, which
+        are stable across layouts), so switching views never loses work.
+        """
+        if self.recorder_df is None:
+            messagebox.showinfo(
+                "No Recorder Data",
+                "Load a recorder CSV or folder first, then you can change the view.",
+            )
+            return
+        new_view = self._choose_recorder_view()
+        if new_view == self.recorder_view:
+            return
+        self.recorder_view = new_view
+        self._refresh_recorder_list()
+
     def _load_recorder_folder(self) -> None:
         """Scan a top-level folder of recorder roll subfolders into one catalog.
 
@@ -963,6 +986,7 @@ class AudioRenamerApp:
         # selected. (Track-filter changes keep state via _refresh_recorder_list.)
         self.recorder_tree.reset()
         self._refresh_recorder_list()
+        self.change_view_btn.config(state="normal")
 
     def _on_track_selected(self, _event=None) -> None:
         self._refresh_recorder_list()
