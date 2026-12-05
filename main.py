@@ -646,6 +646,16 @@ def _natural_key(value: str) -> list:
             for t in re.split(r"(\d+)", str(value))]
 
 
+def _scene_root(scene: str) -> str:
+    """Return the root scene number, e.g. '12' from '12A' or '12B-pickup'.
+
+    Groups all lettered versions of a scene together. Falls back to the whole
+    value when it has no leading digits (e.g. 'PU12'), or '—' when empty.
+    """
+    m = re.match(r"\s*(\d+)", str(scene))
+    return m.group(1) if m else (str(scene).strip() or "—")
+
+
 def enable_column_sort(tree: ttk.Treeview, columns: tuple[str, ...]) -> None:
     """Let the given data columns be sorted by clicking their header.
 
@@ -876,13 +886,18 @@ class AudioRenamerApp:
         btns = tk.Frame(dlg)
         btns.pack(padx=24, pady=(0, 18))
         tk.Button(
-            btns, text="View 1 — Group by Roll\n(folders expand to files)",
-            command=lambda: pick("roll"), width=28, height=3,
+            btns, text="Group by Roll\n(roll folders expand to files)",
+            command=lambda: pick("roll"), width=26, height=3,
             bg="#2196F3", fg="white", font=("Arial", 10),
         ).pack(side="left", padx=6)
         tk.Button(
-            btns, text="View 2 — All Files\n(flat, click headers to sort)",
-            command=lambda: pick("flat"), width=28, height=3,
+            btns, text="Group by Scene\n(scene number expands to takes)",
+            command=lambda: pick("scene"), width=26, height=3,
+            bg="#7E57C2", fg="white", font=("Arial", 10),
+        ).pack(side="left", padx=6)
+        tk.Button(
+            btns, text="All Files\n(flat, click headers to sort)",
+            command=lambda: pick("flat"), width=26, height=3,
             bg="#4CAF50", fg="white", font=("Arial", 10),
         ).pack(side="left", padx=6)
 
@@ -1027,21 +1042,54 @@ class AudioRenamerApp:
             return [row.get("TimeCode"), row.get("UserBits"),
                     row.get("Scene"), row.get("Take"), names]
 
-        if self.recorder_view == "roll":
-            # Grouped: a collapsible parent per roll folder, files nested under.
+        if self.recorder_view in ("roll", "scene"):
+            # Grouped: a collapsible parent per roll folder or scene number,
+            # with files nested underneath and a tri-state group checkbox.
             self.recorder_tree.set_tree_mode(True)
             disable_column_sort(self.recorder_tree, self.recorder_columns)
+
+            if self.recorder_view == "roll":
+                self.recorder_tree.heading("#0", text="Roll / File")
+                # Group by folder (unique), label by sound roll; keep scan order.
+                def group_key(row):
+                    return str(row.get(ROLL_FOLDER_COL, "")) or "—"
+                def group_label(key, row):
+                    return f"Roll {str(row.get(SOUND_ROLL_COL, '')) or '—'}"
+                prefix, unit, sort_groups = "__roll__", "roll(s)", False
+            else:  # scene
+                self.recorder_tree.heading("#0", text="Scene / File")
+                # Group by root scene number so 12A/12B/12C share one node.
+                def group_key(row):
+                    return _scene_root(row.get("Scene", ""))
+                def group_label(key, row):
+                    return f"Scene {key}"
+                prefix, unit, sort_groups = "__scene__", "scene(s)", True
+
             groups: dict[str, list[tuple[int, pd.Series, str]]] = {}
             labels: dict[str, str] = {}
+            order: list[str] = []
             for idx, row, names in display_rows:
-                folder = str(row.get(ROLL_FOLDER_COL, "")) or "—"
-                roll = str(row.get(SOUND_ROLL_COL, "")) or "—"
-                groups.setdefault(folder, []).append((idx, row, names))
-                labels[folder] = roll
-            for folder, items in groups.items():
-                group_iid = f"__roll__{folder}"
+                key = group_key(row)
+                if key not in groups:
+                    groups[key] = []
+                    labels[key] = group_label(key, row)
+                    order.append(key)
+                groups[key].append((idx, row, names))
+
+            if sort_groups:
+                order.sort(key=_natural_key)
+                # Within each scene, order by scene version then take.
+                for key in groups:
+                    groups[key].sort(key=lambda t: (
+                        _natural_key(str(t[1].get("Scene", ""))),
+                        _natural_key(str(t[1].get("Take", ""))),
+                    ))
+
+            for key in order:
+                items = groups[key]
+                group_iid = f"{prefix}{key}"
                 self.recorder_tree.insert_group(
-                    f"Roll {labels[folder]}  ({len(items)})", group_iid
+                    f"{labels[key]}  ({len(items)})", group_iid
                 )
                 for idx, row, names in items:
                     self.recorder_tree.insert(
@@ -1049,7 +1097,7 @@ class AudioRenamerApp:
                     )
                     self.filtered_recorder_indices.append(idx)
             frame_label = (
-                f"Recorder Metadata — {len(groups)} roll(s), "
+                f"Recorder Metadata — {len(groups)} {unit}, "
                 f"{len(display_rows)} take(s)"
             )
         else:
