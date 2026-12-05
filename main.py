@@ -5,10 +5,13 @@ Matches recorder metadata (CSV) with transmitter audio files (CSV)
 using timecode + userbits, then renames/copies files and generates a PDF report.
 """
 
+import datetime
 import io
 import os
 import re
 import shutil
+import sys
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -681,6 +684,51 @@ def disable_column_sort(tree: ttk.Treeview, columns: tuple[str, ...]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Crash handling — log + surface errors instead of the window vanishing
+# ---------------------------------------------------------------------------
+
+CRASH_LOG = Path.home() / "Z-Match-crash.log"
+
+
+def _write_crash(exc_type, exc_value, exc_tb) -> str:
+    """Append a timestamped traceback to CRASH_LOG; return the formatted text."""
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    try:
+        with open(CRASH_LOG, "a", encoding="utf-8") as fh:
+            fh.write(f"\n{'=' * 70}\n"
+                     f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}\n{text}")
+    except OSError:
+        pass
+    return text
+
+
+def install_crash_handler(root: tk.Tk) -> None:
+    """Route unexpected errors to a dialog + log instead of a silent exit.
+
+    PyInstaller --windowed builds have no console, so an uncaught exception
+    just makes the window disappear. This captures both Tk callback exceptions
+    (buttons, bindings — the usual GUI case) and anything uncaught via
+    sys.excepthook, writes the traceback to CRASH_LOG, and shows the user a
+    dialog pointing at it. Callback errors are non-fatal, so the app keeps
+    running where it previously would have vanished.
+    """
+    def report(exc_type, exc_value, exc_tb):
+        _write_crash(exc_type, exc_value, exc_tb)
+        try:
+            messagebox.showerror(
+                "Z-Match — Unexpected Error",
+                f"Something went wrong:\n\n{exc_type.__name__}: {exc_value}\n\n"
+                f"A full report was saved to:\n{CRASH_LOG}\n\n"
+                f"The app will try to keep running — restart it if it misbehaves.",
+            )
+        except Exception:
+            pass  # never let the error handler itself crash
+
+    root.report_callback_exception = report
+    sys.excepthook = report
+
+
+# ---------------------------------------------------------------------------
 # Application
 # ---------------------------------------------------------------------------
 
@@ -691,6 +739,9 @@ class AudioRenamerApp:
         self.root = root
         self.root.title(APP_TITLE)
         self.root.geometry(APP_GEOMETRY)
+
+        # Log + surface errors instead of the window silently disappearing
+        install_crash_handler(self.root)
 
         # State
         self.recorder_df: Optional[pd.DataFrame] = None
